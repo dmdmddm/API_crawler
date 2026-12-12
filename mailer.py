@@ -11,6 +11,11 @@
 설정 = `~/.api_crawler_mail.cnf`. 없으면 발송을 건너뛰고 안내만 남긴다.
 코드에 주소를 박지 않는 이유는 받는 사람이 늘거나 바뀔 때 코드를 안 고치려는 것.
 
+설정에 [ntfy] 절과 topic 값이 있으면 메일 대신 ntfy(휴대폰 푸시 알림)로 보낸다
+(2026-12-12 결정). 이전한 서버는 밖으로 나가는 25 포트 연결이 실패해 메일 서버에
+직접 보내는 방식을 쓸 수 없다. ntfy 는 가입과 계정 비밀번호가 없고, 주제 이름이
+비밀번호 구실을 하므로 로그와 화면에 주제 이름을 출력하지 않는다.
+
 메일 본문에 종료 코드 숫자를 넣지 않는다. 프로그램끼리 주고받는 값이라 읽는
 사람에게 뜻이 전달되지 않는다(2026-07-30). 대신 왜 이 메일이
 왔는지를 문장으로 첫 줄에 적는다.
@@ -18,10 +23,13 @@
 from __future__ import annotations
 
 import configparser
+import json
 import os
 import smtplib
 import socket
 import subprocess
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
@@ -33,6 +41,11 @@ CNF = os.path.expanduser("~/.api_crawler_mail.cnf")
 TIMEOUT = 30
 MAX_CHANGE_LINES = 30      # 변동이 많은 날 메일이 끝없이 길어지는 것을 막는다
 MAX_SUBJECT = 90           # 제목에 쓰는 사유 부분의 길이 상한
+NTFY_URL = "https://ntfy.sh/"          # JSON 발행 주소(주제 주소가 아니라 서버 루트)
+NTFY_BODY_MAX = 3600                   # 본문 바이트 상한(서버 상한 4,096바이트 미만)
+NTFY_TITLE_MAX = 900                   # 제목 바이트 상한(서버 상한 1KB 미만)
+NTFY_CLIP_NOTE = "\n(길어서 뒤를 줄임. 전체는 서버에서 python mailer.py 날짜 로 확인)"
+NTFY_DASH_LABEL = "서버의 public/index.html"   # 계정 이름이 든 절대 경로 대신 보내는 표기
 # 회사 머리줄에 붙이는 변동 종류. 나열 순서도 이 순서다
 KIND_KO = (("added", "등록"), ("removed", "삭제"), ("changed", "가격 변동"))
 
@@ -119,18 +132,30 @@ def load_config():
         return None
     cp = configparser.ConfigParser()
     cp.read(CNF, encoding="utf-8")
+    ntfy = _load_ntfy(cp)
     if not cp.has_section("mail"):
-        return None
+        return {"to": [], "from": "", "host": "", "port": 25, "ntfy": ntfy} if ntfy else None
     sec = cp["mail"]
     to = [a.strip() for a in sec.get("to", "").split(",") if a.strip()]
-    if not to:
+    if not to and not ntfy:
         return None
     return {
         "to": to,
         "from": sec.get("from", "api-crawler@claude-code.local"),
         "host": sec.get("smtp_host", "").strip(),
         "port": sec.getint("smtp_port", 25),
+        "ntfy": ntfy,
     }
+
+
+# [ntfy] 절 읽기. topic 값이 없으면 None
+def _load_ntfy(cp):
+    if not cp.has_section("ntfy"):
+        return None
+    topic = cp["ntfy"].get("topic", "").strip()
+    if not topic:
+        return None
+    return {"topic": topic, "url": cp["ntfy"].get("url", "").strip() or NTFY_URL}
 
 
 def mx_host(address):
@@ -385,14 +410,21 @@ def _prepare_and_send(date_str, headlines, changes, status, prev_date, dash_path
         # 찾아야 하므로 "없어서 건너뜀"으로 뭉치면 설정을 잘못 적은 것을 못 찾는다
         if not os.path.exists(CNF):
             return False, f"설정 파일이 없어 건너뜀 ({CNF})"
-        return False, (f"설정에 받는 주소나 [mail] 절이 없어 건너뜀 ({CNF})")
+        return False, (f"설정에 받는 주소([mail] 절)와 ntfy 주제([ntfy] 절)가 "
+                       f"모두 없어 건너뜀 ({CNF})")
+
+    subject = build_subject(date_str, headlines, hints, changes)
+    if cfg["ntfy"]:
+        body = build_body(date_str, headlines, changes, status, prev_date,
+                          NTFY_DASH_LABEL, urls, upcoming)
+        return _send_ntfy(cfg["ntfy"], subject, body, dry)
 
     host = cfg["host"] or mx_host(cfg["to"][0])
     if not host:
         return False, "받는 쪽 메일 서버를 찾지 못함 (설정의 smtp_host 확인)"
 
     msg = EmailMessage()
-    msg["Subject"] = build_subject(date_str, headlines, hints, changes)
+    msg["Subject"] = subject
     msg["From"] = cfg["from"]
     msg["To"] = ", ".join(cfg["to"])
     msg["Date"] = formatdate(localtime=True)
@@ -425,6 +457,46 @@ def _prepare_and_send(date_str, headlines, changes, status, prev_date, dash_path
         return False, f"연결 실패: {type(e).__name__}: {e}"
     except Exception as e:
         return False, f"예외: {type(e).__name__}: {e}"
+
+
+# UTF-8 바이트 수 기준 자르기. 글자 중간은 자르지 않고 잘랐으면 tail 을 붙임
+def _clip_utf8(text, limit, tail=""):
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    keep = max(limit - len(tail.encode("utf-8")), 0)
+    cut = raw[:keep].decode("utf-8", errors="ignore")
+    if tail and "\n" in cut:      # 줄 중간에서 끊지 않고 마지막 완성된 줄까지만 남김
+        cut = cut[:cut.rfind("\n")]
+    return cut + tail
+
+
+# ntfy 서버 루트에 JSON 으로 발행. 반환 = (보냈나, 사람이 읽을 결과 한 줄)
+def _send_ntfy(ntfy, subject, body, dry):
+    if not ntfy["url"].startswith("https://"):
+        return False, "ntfy 주소가 https:// 로 시작하지 않아 건너뜀 (설정의 [ntfy] url 확인)"
+    title = _clip_utf8(subject, NTFY_TITLE_MAX)
+    message = _clip_utf8(body, NTFY_BODY_MAX, NTFY_CLIP_NOTE)
+    if dry:
+        print("----- 보내지 않고 내용만 출력 (ntfy) -----")
+        print(f"Title: {title}\n")
+        print(message)
+        return False, (f"시험 출력만 함 (보낼 곳 ntfy, 본문 "
+                       f"{len(message.encode('utf-8'))}바이트)")
+
+    payload = {"topic": ntfy["topic"], "title": title, "message": message}
+    req = urllib.request.Request(
+        ntfy["url"], data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            code = r.status
+        return True, f"보냄 → ntfy (HTTP {code})"
+    except urllib.error.HTTPError as e:
+        detail = e.read(300).decode("utf-8", errors="replace")
+        return False, f"ntfy 거부됨 (HTTP {e.code}): {detail}"
+    except (urllib.error.URLError, socket.timeout, OSError) as e:
+        return False, f"ntfy 연결 실패: {type(e).__name__}: {e}"
 
 
 if __name__ == "__main__":
